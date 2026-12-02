@@ -8,6 +8,7 @@
 | Qwen3-VL-32B-Instruct | – | – | – |
 | Qwen3-Embedding-8B | – | – | – |
 | Qwen3-ASR-1.7B (`trn2.48xlarge`, c8) | 136.50 audio-s/s | 184.08 audio-s/s | **+34.9% (1.35×)** ([recipe](examples/covex/qwen3_asr_two_replicas/serve.sh), [results](benchmarks/results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md)) |
+| GLM-5.3-Flash (`trn2.48xlarge`, 8k1k MTP, C32) | not supported | 864.1 tok/s/chip @ 71.8 tok/s/user | new model; tokens-per-dollar parity with H100 (0.93× of H200 parity) ([engine](examples/covex/glm53_flash_trn2/README.md), [results](benchmarks/results/2026-11-27-glm-5.3-flash-8k1k-mtp-trn2.md)) |
 
 ---
 

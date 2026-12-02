@@ -1,0 +1,375 @@
+"""Replicated, deterministic per-replica scheduler (pure Python: no torch, no clocks).
+
+Every rank of a replica owns one `ReplicaScheduler` and feeds it the same event batches and the same greedy ids at the
+same step boundaries, so every rank plans the same steps (the engine's collectives require identical launches).
+Time-based decisions (the wave quiet window) are made by the leader only and reach the scheduler as events.
+
+Policy, decode-protected waves with a lockstep first token:
+- `add` events wait in a FIFO until the replica holds no request at all; then all waiting requests are admitted at
+  once (one wave), each to the least-loaded DP group (ties to the lowest index), at most `max_rows` per group.
+- A request of L >= 2 prompt tokens prefills only `prompt[:L-1]`; the wave's first decode step feeds the last prompt
+  token at position L-1 and its output is generated token 1, so every request of a wave gets its first token from the
+  same decode step and decodes in lockstep (the prefill head output of a chunk ending at L-2 is never used). A
+  one-token prompt prefills it (a slot's KDA state is reset only by a chunk starting at 0) and the prefill emits token 1.
+- A replica step is a prefill step while any admitted request still has prefill left: one chunk per group,
+  round-robin over the group's prefilling requests. Only when every admitted request has finished its prefill do
+  decode steps run, so no prefill chunk ever runs while a request of the replica is decoding (`steps_mixed` stays 0).
+- A request finishes on EOS (counted in its tokens) unless `ignore_eos`, or at `max_tokens`; `cancel` frees its slot
+  at the next step boundary.
+
+Plan 4 (i15), pipelined decode: `plan_next(plan)` plans decode step n+1 from step n's plan BEFORE step n's ids are known
+(the worker launches it, tokens gathered on device from step n's output, then collects step n). Its rows are step n's
+rows that are still live and will not reach `max_tokens` at step n, in the same order (`Plan.src`: each row's index in
+step n's group batch); a row that ends at step n on EOS (or is cancelled while step n+1 is in flight) is a "zombie" of
+step n+1: `apply_tokens` drops its token (its request has already finished; nothing more is emitted) and its one extra
+state write lands in its own slot, which only a later wave reuses (admission waits for an empty replica and the worker
+collects the in-flight step before it launches anything else). `plan_next` returns None (the worker then plans the next
+step synchronously) when no row continues or the decode row bucket would change.
+
+Plan 13 (C1 MTP, GLM_MTP=1): a decode step may return a LIST of tokens for a row (one speculative iteration: the
+committed tokens d1 .. da, g_a, all of them the plain greedy ids); `apply_tokens` emits them in order until the
+request finishes (EOS / max_tokens; the rest of the list is dropped: a truncated verify) and the next decode row feeds
+the last emitted token at the next position, as for one token. Stats: spec_verify_steps (lists), spec_committed_tokens
+(their lengths), spec_emitted_tokens, spec_truncated_verifies.
+
+Plan 6 of c1-mtp (cross-half wavefront prefill, `xhalf`; the C1 "l64" profile, settings.PREFILL_XHALF): a request on
+a half-0 group 2 pg whose prefill is exactly two chunks (chunk < pre <= 2 chunk) and has not started, while the
+half-1 group 2 pg + 1 of the same DP group holds no request, prefills both chunks in ONE step: chunk 1 as group
+2 pg's item and chunk 2 as group 2 pg + 1's item with `follow` set (same slot); the engine runs them as a layer
+wavefront across the halves. Group 2 pg + 1 holds no Seq for it (its plan entry is None); stats: xhalf_steps.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+from .settings import CHUNK  # the default prefill chunk (round 13: 4096)
+
+
+class PrefillChunk(NamedTuple):  # duck-types engine.PrefillItem
+    slot: int
+    start: int
+    ids: list
+    nxt: int = -1  # plan 3 of c1-mtp (MTP prompt prefill): the prompt token after the chunk (-1: none / unknown)
+    follow: bool = False  # plan 6 of c1-mtp: the half-1 chunk of a cross-half wavefront pair (engine.PrefillItem)
+
+
+class DecodeRow(NamedTuple):  # duck-types engine.DecodeRow
+    slot: int
+    pos: int
+    token: int
+
+
+@dataclass(eq=False)
+class Seq:
+    rid: int
+    prompt: list
+    max_tokens: int
+    ignore_eos: bool
+    group: int = -1
+    slot: int = -1
+    pre: int = 0  # prompt tokens to prefill: L - 1 (the first decode step feeds the last one), or L when L == 1
+    pos: int = 0  # prompt tokens prefilled so far
+    n_out: int = 0  # generated tokens, EOS included
+    last: int = 0  # the token the next decode step feeds: prompt[-1] first, then the last generated token
+    done: bool = False  # finished or cancelled (plan 4: a pipelined step's row of a done request is a zombie)
+
+
+@dataclass
+class Plan:
+    kind: str  # "prefill" | "decode"
+    seqs: list  # prefill: Seq | None per group; decode: list[Seq] per group
+    items: list  # engine inputs: PrefillChunk | None per group; list[DecodeRow] per group
+    shape: tuple  # (kind, T or B, C): the engine's compiled shape
+    src: list | None = None  # plan 4 (`plan_next`): per group, each row's index in the previous step's group batch
+    need_ids: bool = True  # plan 1 prefill split: a prefill step whose head ids are used (a one-token prompt ends)
+
+
+@dataclass
+class SchedStats:
+    waves: int = 0
+    wave_rows_total: int = 0  # requests admitted over all waves (wave_rows_mean = wave_rows_total / waves)
+    steps_prefill: int = 0
+    steps_decode: int = 0
+    steps_mixed: int = 0  # steps carrying prefill chunks and decode rows together (never, by construction)
+    unwarmed_shapes: int = 0
+    max_rows_per_group: int = 0
+    finished: int = 0
+    cancelled: int = 0
+    first_tokens_decode: int = 0  # first generated tokens from a decode step (prompt L >= 2)
+    first_tokens_prefill: int = 0  # first generated tokens from a prefill head (prompt L == 1)
+    wave_first_token_steps_max: int = 0  # max over waves of the decode steps that emitted a first token
+    decode_ctx_hist: dict = field(default_factory=dict)  # decode context bucket -> steps
+    steps_pipelined: int = 0  # plan 4: decode steps planned by `plan_next` (tokens fed on device)
+    zombie_rows: int = 0  # plan 4: rows of pipelined steps whose request had already finished (token dropped)
+    spec_verify_steps: int = 0  # plan 13: speculative iterations (a row's token list)
+    spec_committed_tokens: int = 0  # plan 13: tokens committed by them (AL = committed / verify steps)
+    spec_emitted_tokens: int = 0  # plan 13: of those, emitted (the rest fell after the request's end)
+    spec_truncated_verifies: int = 0  # plan 13: iterations whose list was cut by EOS / max_tokens
+    xhalf_steps: int = 0  # plan 6 (c1-mtp): prefill steps that ran a cross-half wavefront pair
+
+
+class UnwarmedShape(AssertionError):
+    pass
+
+
+class ReplicaScheduler:
+    def __init__(self, ecfg, eos_ids, *, chunk: int = CHUNK, max_rows: int | None = None, warmed=None,
+                 strict: bool = False, on_admit=None, wave_capacity: int | None = None, max_active: int | None = None,
+                 xhalf: bool = False):
+        self.e = ecfg
+        self.dp = getattr(ecfg, "pgroups", ecfg.dp)  # plan 1 prefill split: dp x halves scheduler groups ("l64")
+        self.chunk = chunk
+        self.max_rows = max_rows or max(ecfg.decode_buckets)
+        self.eos = frozenset(eos_ids)
+        self.warmed = None if warmed is None else frozenset(warmed)
+        self.strict = strict
+        self.on_admit = on_admit  # test-only hook (CPU stub engine): on_admit(group, slot, prompt) per admission
+        self.wave_cap = wave_capacity  # plan 27: a C<N> profile's per-replica share of N (None: every group full)
+        self.max_active = max_active  # C1 plan 1: at most this many admitted requests (the rest wait in order)
+        # plan 6 (c1-mtp): cross-half wavefront pairs (two prefill halves interleaved as groups 2 pg / 2 pg + 1)
+        self.xhalf = bool(xhalf) and getattr(ecfg, "halves", 1) == 2
+        self.groups: list[list[Seq]] = [[] for _ in range(self.dp)]
+        self.free: list[list[int]] = [list(range(1, ecfg.slots)) for _ in range(self.dp)]
+        self.rr = [0] * self.dp
+        self.waiting: deque[Seq] = deque()
+        self.by_rid: dict[int, Seq] = {}
+        self.wave_ft_steps = 0  # decode steps of the current wave that emitted a first token
+        self.stats = SchedStats()
+
+    # ------------------------------------------------------------------ state
+    def n_admitted(self) -> int:
+        return sum(len(g) for g in self.groups)
+
+    def idle(self) -> bool:
+        """No request admitted or waiting: the next wave may start."""
+        return not self.by_rid
+
+    def wave_capacity(self) -> int:
+        """Held requests that start a wave at once: `max_rows` per DP group, bounded by the group's request slots
+        and (plan 27, a C<N> profile) by the replica's share of N. Admission itself still fills every group up to
+        `max_rows`."""
+        full = self.dp * min(self.max_rows, self.e.slots - 1)
+        if self.max_active is not None:
+            full = min(full, self.max_active)
+        return full if self.wave_cap is None else min(full, self.wave_cap)
+
+    # ------------------------------------------------------------------ events
+    def apply_events(self, events) -> list[int]:
+        """Apply one broadcast event batch; returns the rids whose state was released by a cancel (unknown rids
+        included: a cancel may race with the request's own finish)."""
+        freed = []
+        for ev in events:
+            kind = ev[0]
+            if kind == "add":
+                _, rid, prompt, max_tokens, ignore_eos = ev
+                assert rid not in self.by_rid, rid
+                assert len(prompt) >= 1, rid
+                s = Seq(rid, list(prompt), int(max_tokens), bool(ignore_eos))
+                s.pre = len(s.prompt) - 1 if len(s.prompt) >= 2 else len(s.prompt)
+                self.by_rid[rid] = s
+                self.waiting.append(s)
+            elif kind == "cancel":
+                freed.append(ev[1])
+                self._cancel(ev[1])
+        self._admit()
+        return freed
+
+    def _cancel(self, rid: int) -> None:
+        s = self.by_rid.pop(rid, None)
+        if s is None:
+            return
+        self.stats.cancelled += 1
+        s.done = True
+        if s.group < 0:
+            self.waiting.remove(s)
+        else:
+            self.groups[s.group].remove(s)
+            self.free[s.group].append(s.slot)
+
+    def _admit(self) -> None:
+        if self.n_admitted() or not self.waiting:
+            return
+        placed = 0
+        while self.waiting and (self.max_active is None or placed < self.max_active):
+            room = [g for g in range(self.dp) if self.free[g] and len(self.groups[g]) < self.max_rows]
+            if not room:
+                break
+            g = min(room, key=lambda k: (len(self.groups[k]), k))
+            s = self.waiting.popleft()
+            s.group, s.slot = g, self.free[g].pop(0)
+            self.groups[g].append(s)
+            if self.on_admit is not None:
+                self.on_admit(g, s.slot, s.prompt)
+            placed += 1
+        if placed:
+            self.stats.waves += 1
+            self.stats.wave_rows_total += placed
+            self.wave_ft_steps = 0
+
+    # ------------------------------------------------------------------ steps
+    def plan(self) -> Plan | None:
+        pre = [[s for s in grp if s.pos < s.pre] for grp in self.groups]
+        if any(pre):
+            seqs, items = [], []
+            for g in range(self.dp):
+                if not pre[g]:
+                    seqs.append(None)
+                    items.append(None)
+                    continue
+                s = pre[g][self.rr[g] % len(pre[g])]
+                n = min(self.chunk, s.pre - s.pos)
+                seqs.append(s)
+                e = s.pos + n
+                items.append(PrefillChunk(s.slot, s.pos, s.prompt[s.pos:e], s.prompt[e] if e < len(s.prompt) else -1))
+            pair = self._pair(seqs, items) if self.xhalf else None
+            act = [it for it in items if it is not None]
+            plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]),
+                        need_ids=any(s is not None and s.pre == len(s.prompt) and s.pos + len(it.ids) == s.pre
+                                     for s, it in zip(seqs, items)))
+        elif self.n_admitted():
+            seqs = [list(grp) for grp in self.groups]
+            # Position L - 1 + n_out: the first row feeds prompt[-1] at L - 1 (L >= 2), later rows the last token.
+            items = [[DecodeRow(s.slot, len(s.prompt) + s.n_out - 1, s.last) for s in grp] for grp in seqs]
+            max_rows = max(len(r) for r in items)
+            plan = Plan("decode", seqs, items,
+                        ("decode",) + self.e.decode_shape(max_rows, max(r.pos for rows in items for r in rows)))
+        else:
+            return None
+        if plan.kind == "prefill" and pair is not None:
+            self.stats.xhalf_steps += 1
+        if self.warmed is not None and plan.shape not in self.warmed:
+            self.stats.unwarmed_shapes += 1
+            if self.strict:
+                raise UnwarmedShape(plan.shape)
+        return plan
+
+    def _pair(self, seqs, items) -> int | None:
+        """Plan 6: turn the first eligible half-0 request into a cross-half wavefront pair (its chunk 2 as the
+        follow item of the half-1 group of its DP group, in place in `items`) -> that half-1 group, or None."""
+        for g0 in range(0, self.dp, 2):
+            s, g1 = seqs[g0], g0 + 1
+            if s is None or items[g1] is not None or self.groups[g1] or s.pos != 0:
+                continue
+            if not self.chunk < s.pre <= 2 * self.chunk or len(items[g0].ids) != self.chunk:
+                continue
+            e = s.pre
+            items[g1] = PrefillChunk(s.slot, self.chunk, s.prompt[self.chunk:e],
+                                     s.prompt[e] if e < len(s.prompt) else -1, True)
+            return g1
+        return None
+
+    def plan_next(self, plan: Plan) -> Plan | None:
+        """Plan 4: the decode step after the (launched, not yet collected) decode step `plan`, before its ids are
+        known: every row of `plan` whose request is still live and will not reach max_tokens with `plan`'s token, at
+        the next position, in the same order; the fed tokens come from `plan`'s output on device (`Plan.src`), so the
+        rows' `token` is -1. None if no row continues or the row bucket changes (the worker then plans the next step
+        after collecting `plan`, with the host's tokens)."""
+        if plan.kind != "decode":
+            return None
+        seqs, items, src = [], [], []
+        for grp in plan.seqs:
+            ks = [i for i, s in enumerate(grp) if not s.done and s.n_out + 1 < s.max_tokens]
+            seqs.append([grp[i] for i in ks])
+            # after `plan`'s token, n_out is one more: position L - 1 + (n_out + 1)
+            items.append([DecodeRow(grp[i].slot, len(grp[i].prompt) + grp[i].n_out, -1) for i in ks])
+            src.append(ks)
+        n = max(len(r) for r in items)
+        if n == 0:
+            return None
+        shape = ("decode",) + self.e.decode_shape(n, max(r.pos for rows in items for r in rows))
+        if shape[1] != plan.shape[1]:
+            return None
+        if self.warmed is not None and shape not in self.warmed:
+            self.stats.unwarmed_shapes += 1
+            if self.strict:
+                raise UnwarmedShape(shape)
+        self.stats.steps_pipelined += 1
+        return Plan("decode", seqs, items, shape, src)
+
+    def apply_tokens(self, plan: Plan, ids) -> list[tuple[int, int, str | None]]:
+        """Apply a collected step's greedy ids; returns (rid, token, finish_reason | None) per emitted token."""
+        out = []
+        st = self.stats
+        if plan.kind == "prefill":
+            st.steps_prefill += 1
+            for g, s in enumerate(plan.seqs):
+                if s is None:
+                    continue
+                self.rr[g] += 1
+                s.pos += len(plan.items[g].ids)
+                fol = plan.items[g + 1] if g + 1 < len(plan.items) else None
+                if fol is not None and getattr(fol, "follow", False):  # plan 6: the pair's chunk 2 ran on half 1
+                    s.pos += len(fol.ids)
+                if s.pos == s.pre:
+                    if s.pre == len(s.prompt):  # one-token prompt: the prefill head emits token 1
+                        st.first_tokens_prefill += 1
+                        out.append(self._emit(s, ids[g]))
+                    else:  # the wave's first decode step feeds the last prompt token; this head output is unused
+                        s.last = s.prompt[-1]
+        else:
+            st.steps_decode += 1
+            c = plan.shape[2]
+            st.decode_ctx_hist[c] = st.decode_ctx_hist.get(c, 0) + 1
+            st.max_rows_per_group = max(st.max_rows_per_group, max(len(r) for r in plan.seqs))
+            first = 0
+            for g, grp in enumerate(plan.seqs):
+                for s, tok in zip(grp, ids[g]):
+                    if s.done:  # plan 4: a zombie row of a pipelined step (its request already ended): dropped
+                        st.zombie_rows += 1
+                        continue
+                    if s.n_out == 0:
+                        first += 1
+                    if isinstance(tok, (list, tuple)):  # plan 13: one speculative iteration's committed tokens
+                        st.spec_verify_steps += 1
+                        st.spec_committed_tokens += len(tok)
+                        for i, t in enumerate(tok):
+                            out.append(self._emit(s, int(t)))
+                            st.spec_emitted_tokens += 1
+                            if s.done:
+                                st.spec_truncated_verifies += i + 1 < len(tok)
+                                break
+                        continue
+                    out.append(self._emit(s, tok))
+            if first:
+                st.first_tokens_decode += first
+                self.wave_ft_steps += 1
+                st.wave_first_token_steps_max = max(st.wave_first_token_steps_max, self.wave_ft_steps)
+        self._admit()
+        return out
+
+    def _emit(self, s: Seq, tok: int):
+        s.n_out += 1
+        s.last = tok
+        fin = None
+        if tok in self.eos and not s.ignore_eos:
+            fin = "stop"
+        elif s.n_out >= s.max_tokens:
+            fin = "length"
+        if fin is not None:
+            s.done = True
+            del self.by_rid[s.rid]
+            self.groups[s.group].remove(s)
+            self.free[s.group].append(s.slot)
+            self.stats.finished += 1
+        return s.rid, tok, fin
+
+
+def xhalf_items(ecfg, slot: int, n: int, ids=None, nxt: int = -1, paired: bool = True) -> list:
+    """Plan 6 (c1-mtp): the prefill items of an n-token prefill (CHUNK < n <= 2 CHUNK) on scheduler group 0's
+    `slot` as one cross-half wavefront step (paired; chunk 2 as group 1's follow item), or (paired=False) as the two
+    sequential steps' item lists. ids: the n prefilled tokens (default: distinct synthetic tokens); nxt: the token
+    after them (-1: none)."""
+    T = CHUNK
+    assert T < n <= 2 * T, n
+    ids = [(1000 + 7919 * i) % 150000 for i in range(n + 1)] if ids is None else list(ids)
+    if nxt < 0 and len(ids) > n:
+        nxt = ids[n]
+    G = getattr(ecfg, "pgroups", ecfg.dp)
+    c1 = PrefillChunk(slot, 0, ids[:T], ids[T])
+    c2 = PrefillChunk(slot, T, ids[T:n], nxt, paired)
+    if paired:
+        return [c1, c2] + [None] * (G - 2)
+    return [[c1] + [None] * (G - 1), [c2] + [None] * (G - 1)]

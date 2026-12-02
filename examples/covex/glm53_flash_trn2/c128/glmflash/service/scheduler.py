@@ -1,0 +1,490 @@
+"""Replicated, deterministic per-replica scheduler (pure Python: no torch, no clocks).
+
+Every rank of a replica owns one `ReplicaScheduler` and feeds it the same event batches and the same greedy ids at the
+same step boundaries, so every rank plans the same steps (the engine's collectives require identical launches).
+Time-based decisions (the wave quiet window) are made by the leader only and reach the scheduler as events.
+
+Policy, decode-protected waves with a lockstep first token:
+- `add` events wait in a FIFO until the replica holds no request at all; then all waiting requests are admitted at
+  once (one wave), each to the least-loaded DP group (ties to the lowest index), at most `max_rows` per group.
+- A request of L >= 2 prompt tokens prefills only `prompt[:L-1]`; the wave's first decode step feeds the last prompt
+  token at position L-1 and its output is generated token 1, so every request of a wave gets its first token from the
+  same decode step and decodes in lockstep (the prefill head output of a chunk ending at L-2 is never used). A
+  one-token prompt prefills it (a slot's KDA state is reset only by a chunk starting at 0) and the prefill emits token 1.
+- A replica step is a prefill step while any admitted request still has prefill left: one chunk per group,
+  round-robin over the group's prefilling requests. Only when every admitted request has finished its prefill do
+  decode steps run, so no prefill chunk ever runs while a request of the replica is decoding (`steps_mixed` stays 0).
+- A request finishes on EOS (counted in its tokens) unless `ignore_eos`, or at `max_tokens`; `cancel` frees its slot
+  at the next step boundary.
+
+Plan 4 (i15), pipelined decode: `plan_next(plan)` plans decode step n+1 from step n's plan BEFORE step n's ids are known
+(the worker launches it, tokens gathered on device from step n's output, then collects step n). Its rows are step n's
+rows that are still live and will not reach `max_tokens` at step n, in the same order (`Plan.src`: each row's index in
+step n's group batch); a row that ends at step n on EOS (or is cancelled while step n+1 is in flight) is a "zombie" of
+step n+1: `apply_tokens` drops its token (its request has already finished; nothing more is emitted) and its one extra
+state write lands in its own slot, which only a later wave reuses (admission waits for an empty replica and the worker
+collects the in-flight step before it launches anything else). `plan_next` returns None (the worker then plans the next
+step synchronously) when no row continues or the decode row bucket would change.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+from .settings import CHUNK  # the default prefill chunk (round 13: 4096)
+
+# gpu-mtp plan 4 stage 3 (MTP k = 1, engine/spec.py): with `spec` the decode phase of a wave runs speculative
+# ITERATIONS instead of decode steps. One iteration per launch verifies every live request's draft (2 rows per
+# request: pair i of a DP group = request slot i + 1) and commits a + 1 tokens (a in {0, 1}, decided on device). The
+# worker keeps one iteration in flight: `plan_spec_next(prev)` plans iteration n + 1 before n's tokens are read (live
+# = not done and n_out + 1 < max_tokens with the n_out known; a pair whose request ends at n (EOS, or 2 tokens reaching
+# max_tokens) rides n + 1 as a zombie: its tokens are dropped and it is not counted), and `apply_spec(plan, info)`
+# commits n's tokens, truncated at EOS / max_tokens. The planning reads only committed (read-back) state, so it is
+# the same in both accept modes; the synthetic mode only fills each planned pair's a_in from `SynAccept`.
+
+
+class SynAccept:
+    """Deterministic error diffusion of the synthetic acceptance (task glm-8k1k-i15-gpu-mtp, GLM_MTP_ACCEPT=synthetic):
+    each planned verify of a live pair commits n = clamp(round(AL (S + 1) - C), 1, k + 1) tokens (a = n - 1), S / C
+    the run's counted verify steps / committed tokens plus the planned, not yet read iterations' (pending). When an
+    iteration is read, its pending share is replaced by what it really counted (zombies and truncated steps included),
+    so C / S stays within ~1 / S of AL. A fresh request's first verify (dummy draft) commits 1 (a 0)."""
+
+    def __init__(self, al: float, k: int = 1):
+        assert k >= 1 and 1.0 <= al <= k + 1, (k, al)
+        self.al, self.k = float(al), k
+        self.steps = self.committed = 0  # counted (read) totals
+        self.p_steps = self.p_comm = 0  # planned, not yet read
+
+    def plan_a(self, dummy: bool) -> int:
+        n = 1 if dummy else int(self.al * (self.steps + self.p_steps + 1) - (self.committed + self.p_comm) + 0.5)
+        n = min(max(n, 1), self.k + 1)
+        self.p_steps += 1
+        self.p_comm += n
+        return n - 1
+
+    def settle(self, planned_steps: int, planned_comm: int, steps: int, committed: int) -> None:
+        self.p_steps -= planned_steps
+        self.p_comm -= planned_comm
+        self.steps += steps
+        self.committed += committed
+
+
+class PrefillChunk(NamedTuple):  # duck-types engine.PrefillItem
+    slot: int
+    start: int
+    ids: list
+    nxt: int = 0  # gpu-mtp plan 4 stage 3c: the prompt token after the chunk (the MTP fill's last row; 0 if none)
+
+
+class DecodeRow(NamedTuple):  # duck-types engine.DecodeRow
+    slot: int
+    pos: int
+    token: int
+
+
+@dataclass(eq=False)
+class Seq:
+    rid: int
+    prompt: list
+    max_tokens: int
+    ignore_eos: bool
+    group: int = -1
+    slot: int = -1
+    pre: int = 0  # prompt tokens to prefill: L - 1 (the first decode step feeds the last one), or L when L == 1
+    pos: int = 0  # prompt tokens prefilled so far
+    n_out: int = 0  # generated tokens, EOS included
+    last: int = 0  # the token the next decode step feeds: prompt[-1] first, then the last generated token
+    done: bool = False  # finished or cancelled (plan 4: a pipelined step's row of a done request is a zombie)
+    kj: int = 0  # gpu-mtp plan 4: index (0 .. KDA_RING - 1) of the request's current KDA slot among its own (host mirror)
+    tail: bool = False  # gpu-mtp plan 4 stage 3c: prefilled prompt[:L - 2]; its first iteration is the prompt-tail pair
+
+
+@dataclass
+class Plan:
+    kind: str  # "prefill" | "decode"
+    seqs: list  # prefill: Seq | None per group; decode: list[Seq] per group
+    items: list  # engine inputs: PrefillChunk | None per group; list[DecodeRow] per group
+    shape: tuple  # (kind, T or B, C): the engine's compiled shape
+    src: list | None = None  # plan 4 (`plan_next`): per group, each row's index in the previous step's group batch
+    spec: dict | None = None  # gpu-mtp plan 4: the spec iteration's per-group pair arrays (see `_plan_spec`)
+
+
+@dataclass
+class SchedStats:
+    waves: int = 0
+    wave_rows_total: int = 0  # requests admitted over all waves (wave_rows_mean = wave_rows_total / waves)
+    steps_prefill: int = 0
+    steps_decode: int = 0
+    steps_mixed: int = 0  # steps carrying prefill chunks and decode rows together (never, by construction)
+    unwarmed_shapes: int = 0
+    max_rows_per_group: int = 0
+    finished: int = 0
+    cancelled: int = 0
+    first_tokens_decode: int = 0  # first generated tokens from a decode step (prompt L >= 2)
+    first_tokens_prefill: int = 0  # first generated tokens from a prefill head (prompt L == 1)
+    wave_first_token_steps_max: int = 0  # max over waves of the decode steps that emitted a first token
+    decode_ctx_hist: dict = field(default_factory=dict)  # decode context bucket -> steps
+    steps_pipelined: int = 0  # plan 4: decode steps planned by `plan_next` (tokens fed on device)
+    zombie_rows: int = 0  # plan 4: rows of pipelined steps whose request had already finished (token dropped)
+    # gpu-mtp plan 4 (CANDIDATE_CONTRACT "MTP", /state.spec): verify steps of live requests (a zombie pair's is not
+    # one), the tokens they appended (bonus included, truncation excluded), drafted = verify steps x k; per-a counts
+    spec_verify_steps: int = 0
+    spec_committed_tokens: int = 0
+    spec_drafted_tokens: int = 0
+    spec_accept_hist: list = field(default_factory=lambda: [0, 0])
+    spec_iterations: int = 0
+
+
+class UnwarmedShape(AssertionError):
+    pass
+
+
+class ReplicaScheduler:
+    def __init__(self, ecfg, eos_ids, *, chunk: int = CHUNK, max_rows: int | None = None, warmed=None,
+                 strict: bool = False, on_admit=None, spec: dict | None = None):
+        """spec (gpu-mtp plan 4): {"mode": "real" | "synthetic", "al": float} -> decode as MTP k = 1 iterations."""
+        self.e = ecfg
+        self.dp = ecfg.dp
+        self.chunk = chunk
+        self.max_rows = max_rows or max(ecfg.decode_buckets)
+        self.eos = frozenset(eos_ids)
+        self.warmed = None if warmed is None else frozenset(warmed)
+        self.strict = strict
+        self.on_admit = on_admit  # test-only hook (CPU stub engine): on_admit(group, slot, prompt) per admission
+        self.groups: list[list[Seq]] = [[] for _ in range(self.dp)]
+        self.free: list[list[int]] = [list(range(1, ecfg.slots)) for _ in range(self.dp)]
+        self.rr = [0] * self.dp
+        self.waiting: deque[Seq] = deque()
+        self.by_rid: dict[int, Seq] = {}
+        self.wave_ft_steps = 0  # decode steps of the current wave that emitted a first token
+        self.stats = SchedStats()
+        self.spec = spec
+        self.syn = None
+        if spec is not None:
+            assert getattr(ecfg, "mtp_k", 0) == 1 and spec["mode"] in ("real", "synthetic"), (spec, ecfg)
+            self.syn = SynAccept(spec["al"]) if spec["mode"] == "synthetic" else None
+
+    def reset_spec_accounting(self) -> None:
+        """Start the synthetic error diffusion afresh (the worker calls it when serving starts)."""
+        if self.syn is not None:
+            self.syn = SynAccept(self.spec["al"])
+
+    # ------------------------------------------------------------------ state
+    def n_admitted(self) -> int:
+        return sum(len(g) for g in self.groups)
+
+    def idle(self) -> bool:
+        """No request admitted or waiting: the next wave may start."""
+        return not self.by_rid
+
+    def wave_capacity(self) -> int:
+        """Requests one wave admits at most: `max_rows` per DP group, bounded by the group's request slots."""
+        return self.dp * min(self.max_rows, self.e.slots - 1)
+
+    # ------------------------------------------------------------------ events
+    def apply_events(self, events) -> list[int]:
+        """Apply one broadcast event batch; returns the rids whose state was released by a cancel (unknown rids
+        included: a cancel may race with the request's own finish)."""
+        freed = []
+        for ev in events:
+            kind = ev[0]
+            if kind == "add":
+                _, rid, prompt, max_tokens, ignore_eos = ev
+                assert rid not in self.by_rid, rid
+                assert len(prompt) >= 1, rid
+                s = Seq(rid, list(prompt), int(max_tokens), bool(ignore_eos))
+                s.pre = len(s.prompt) - 1 if len(s.prompt) >= 2 else len(s.prompt)
+                if self.spec is not None and len(s.prompt) >= 3:  # gpu-mtp plan 4 stage 3c: the prompt-tail pair
+                    s.pre, s.tail = len(s.prompt) - 2, True
+                self.by_rid[rid] = s
+                self.waiting.append(s)
+            elif kind == "cancel":
+                freed.append(ev[1])
+                self._cancel(ev[1])
+        self._admit()
+        return freed
+
+    def _cancel(self, rid: int) -> None:
+        s = self.by_rid.pop(rid, None)
+        if s is None:
+            return
+        self.stats.cancelled += 1
+        s.done = True
+        if s.group < 0:
+            self.waiting.remove(s)
+        else:
+            self.groups[s.group].remove(s)
+            self.free[s.group].append(s.slot)
+
+    def _admit(self) -> None:
+        if self.n_admitted() or not self.waiting:
+            return
+        placed = 0
+        while self.waiting:
+            room = [g for g in range(self.dp) if self.free[g] and len(self.groups[g]) < self.max_rows]
+            if not room:
+                break
+            g = min(room, key=lambda k: (len(self.groups[k]), k))
+            s = self.waiting.popleft()
+            s.group, s.slot = g, self.free[g].pop(0)
+            self.groups[g].append(s)
+            if self.on_admit is not None:
+                self.on_admit(g, s.slot, s.prompt)
+            placed += 1
+        if placed:
+            self.stats.waves += 1
+            self.stats.wave_rows_total += placed
+            self.wave_ft_steps = 0
+
+    # ------------------------------------------------------------------ steps
+    def plan(self) -> Plan | None:
+        pre = [[s for s in grp if s.pos < s.pre] for grp in self.groups]
+        if any(pre):
+            seqs, items = [], []
+            for g in range(self.dp):
+                if not pre[g]:
+                    seqs.append(None)
+                    items.append(None)
+                    continue
+                s = pre[g][self.rr[g] % len(pre[g])]
+                n = min(self.chunk, s.pre - s.pos)
+                seqs.append(s)
+                nxt = s.prompt[s.pos + n] if s.pos + n < len(s.prompt) else 0
+                items.append(PrefillChunk(s.slot, s.pos, s.prompt[s.pos:s.pos + n], nxt))
+            act = [it for it in items if it is not None]
+            plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]))
+        elif self.n_admitted() and self.spec is not None:
+            plan = self._plan_spec(None)
+        elif self.n_admitted():
+            seqs = [list(grp) for grp in self.groups]
+            # Position L - 1 + n_out: the first row feeds prompt[-1] at L - 1 (L >= 2), later rows the last token.
+            items = [[DecodeRow(s.slot, len(s.prompt) + s.n_out - 1, s.last) for s in grp] for grp in seqs]
+            max_rows = max(len(r) for r in items)
+            plan = Plan("decode", seqs, items,
+                        ("decode",) + self.e.decode_shape(max_rows, max(r.pos for rows in items for r in rows)))
+        else:
+            return None
+        if self.warmed is not None and plan.shape not in self.warmed:
+            self.stats.unwarmed_shapes += 1
+            if self.strict:
+                raise UnwarmedShape(plan.shape)
+        return plan
+
+    def plan_next(self, plan: Plan) -> Plan | None:
+        """Plan 4: the decode step after the (launched, not yet collected) decode step `plan`, before its ids are
+        known: every row of `plan` whose request is still live and will not reach max_tokens with `plan`'s token, at
+        the next position, in the same order; the fed tokens come from `plan`'s output on device (`Plan.src`), so the
+        rows' `token` is -1. None if no row continues or the row bucket changes (the worker then plans the next step
+        after collecting `plan`, with the host's tokens)."""
+        if plan.kind != "decode":
+            return None
+        seqs, items, src = [], [], []
+        for grp in plan.seqs:
+            ks = [i for i, s in enumerate(grp) if not s.done and s.n_out + 1 < s.max_tokens]
+            seqs.append([grp[i] for i in ks])
+            # after `plan`'s token, n_out is one more: position L - 1 + (n_out + 1)
+            items.append([DecodeRow(grp[i].slot, len(grp[i].prompt) + grp[i].n_out, -1) for i in ks])
+            src.append(ks)
+        n = max(len(r) for r in items)
+        if n == 0:
+            return None
+        shape = ("decode",) + self.e.decode_shape(n, max(r.pos for rows in items for r in rows))
+        if shape[1] != plan.shape[1]:
+            return None
+        if self.warmed is not None and shape not in self.warmed:
+            self.stats.unwarmed_shapes += 1
+            if self.strict:
+                raise UnwarmedShape(shape)
+        self.stats.steps_pipelined += 1
+        return Plan("decode", seqs, items, shape, src)
+
+    # ------------------------------------------------------------------ gpu-mtp plan 4: spec iterations
+    def kall(self, slot: int) -> tuple:
+        """The KDA_RING KDA slots of request slot `slot` (EngineConfig.kslot); scratch 0 -> all 0."""
+        from glmflash.neuron.engine.config import KDA_RING
+
+        return tuple(self.e.kslot(slot, j) for j in range(KDA_RING))
+
+    def plan_spec_next(self, prev: Plan) -> Plan | None:
+        """The iteration after the (launched, not yet read) iteration `prev`, from read-back state only: None if no
+        pair stays live (or the row bucket would grow: never within a wave)."""
+        if prev.kind != "spec":
+            return None
+        plan = self._plan_spec(prev)
+        if plan is not None and plan.shape[1] > prev.shape[1]:
+            return None
+        return plan
+
+    def _plan_spec(self, prev: Plan | None) -> Plan | None:
+        """A spec iteration plan. prev None: a fresh launch from host state (the wave's first iteration: a request
+        that prefilled prompt[:L - 2] verifies its prompt-tail pair (stage 3c); a shorter prompt's row token y = the
+        last fed token with a dummy draft = y); else the device-fed iteration after prev. plan.spec: per group, P
+        pairs (pair i = slot i + 1): live 0/1, slots (request slot, 0 dead), kall (KDA_RING KDA slots), a_in (the planned a),
+        use (1: a = a_in on device: synthetic mode, and the prompt-tail pair in both modes; 0: real acceptance),
+        tail, fresh rows (c - 1, y, d1, kj) (prev None)."""
+        fresh = prev is None
+        pairs = []
+        for g, grp in enumerate(self.groups):
+            m = {}
+            cont = None if fresh else {id(s) for s in prev.seqs[g] if s is not None}
+            for s in grp:
+                if s.done or s.pos < s.pre or (cont is not None and id(s) not in cont):
+                    continue  # (a later wave's request, admitted while a zombie iteration is in flight: not ours)
+                if not fresh and s.n_out + 1 >= s.max_tokens:  # ends with prev's tokens for sure
+                    continue
+                m[s.slot - 1] = s
+            pairs.append(m)
+        n = max((max(m) + 1 for m in pairs if m), default=0)
+        if n == 0:
+            return None
+        P = self.e.bucket(tuple(b // 2 for b in self.e.spec_rows), n)
+        B = 2 * P
+        hi = max(len(s.prompt) + s.n_out + (0 if fresh else 2) for m in pairs for s in m.values())
+        Cb = self.e.bucket(self.e.spec_buckets, min(hi + 1, self.e.cmax))
+        syn = 1 if self.syn is not None else 0
+        sp = {"live": [], "slots": [], "kall": [], "a_in": [], "use": [], "tail": [], "fresh": [] if fresh else None,
+              "planned": [0, 0]}
+        seqs = []
+        for m in pairs:
+            row = [m.get(i) for i in range(P)]
+            seqs.append(row)
+            sp["live"].append(tuple(0 if s is None else 1 for s in row))
+            sp["slots"].append(tuple(0 if s is None else s.slot for s in row))
+            sp["kall"].append(tuple(self.kall(0 if s is None else s.slot) for s in row))
+            a_in, use, tail = [], [], []
+            for s in row:
+                a, u, t = 0, syn, 0
+                if s is not None and fresh and s.tail:  # stage 3c: the prompt-tail pair, a fixed to 1, commits g1
+                    a, u, t = 1, 1, 1
+                    if self.syn is not None:
+                        sp["planned"][0] += 1
+                        sp["planned"][1] += 1
+                elif s is not None and self.syn is not None:
+                    a = self.syn.plan_a(dummy=fresh)
+                    sp["planned"][0] += 1
+                    sp["planned"][1] += a + 1
+                a_in.append(a)
+                use.append(u)
+                tail.append(t)
+            sp["a_in"].append(tuple(a_in))
+            sp["use"].append(tuple(use))
+            sp["tail"].append(tuple(tail))
+            if fresh:
+                sp["fresh"].append(tuple(
+                    (0, 0, 0, 0) if s is None else
+                    (len(s.prompt) - 2, s.prompt[-2], s.prompt[-1], s.kj) if s.tail else
+                    (len(s.prompt) + s.n_out - 1, s.last, s.last, s.kj) for s in row))
+        plan = Plan("spec", seqs, None, ("spec", B, Cb), spec=sp)
+        if self.warmed is not None and plan.shape not in self.warmed:
+            self.stats.unwarmed_shapes += 1
+            if self.strict:
+                raise UnwarmedShape(plan.shape)
+        if not fresh:
+            self.stats.steps_pipelined += 1
+        return plan
+
+    def apply_spec(self, plan: Plan, info) -> list[tuple[int, int, str | None]]:
+        """Commit a read iteration: info[g][i] = (a, tok0, tok1) of pair i of group g; a live request appends
+        toks[:a + 1], truncated at EOS (unless ignore_eos) / max_tokens. -> (rid, token, finish | None) per token."""
+        out = []
+        st = self.stats
+        st.steps_decode += 1
+        st.spec_iterations += 1
+        c = plan.shape[2]
+        st.decode_ctx_hist[c] = st.decode_ctx_hist.get(c, 0) + 1
+        st.max_rows_per_group = max(st.max_rows_per_group, max(sum(r) for r in plan.spec["live"]))
+        steps = committed = first = 0
+        for g, row in enumerate(plan.seqs):
+            for i, s in enumerate(row):
+                if s is None:
+                    continue
+                a, t0, t1 = info[g][i]
+                assert a in (0, 1), (g, i, info[g][i])
+                if plan.spec["use"][g][i]:
+                    assert a == plan.spec["a_in"][g][i], ("planned a", g, i, a, plan.spec["a_in"][g][i])
+                tail = plan.spec["tail"][g][i]
+                s.kj = (s.kj + 1 + a) % len(plan.spec["kall"][g][i])  # the device's KDA rotation (spec.next_state)
+                if s.done:  # a zombie pair (its request ended at an earlier iteration): dropped, not counted
+                    st.zombie_rows += 1
+                    continue
+                if s.n_out == 0:
+                    first += 1
+                if tail:  # stage 3c: the prompt-tail pair (t0 = prompt[L - 1], accepted by construction)
+                    s.tail = False
+                n = 0
+                for tok in ((t1,) if tail else (t0,) if a == 0 else (t0, t1)):
+                    if s.done:
+                        break
+                    out.append(self._emit(s, tok))
+                    n += 1
+                steps += 1
+                committed += n
+                st.spec_accept_hist[0 if tail else a] += 1
+        st.spec_verify_steps += steps
+        st.spec_committed_tokens += committed
+        st.spec_drafted_tokens += steps  # k = 1 draft token per verify
+        if self.syn is not None:
+            self.syn.settle(plan.spec["planned"][0], plan.spec["planned"][1], steps, committed)
+        if first:
+            st.first_tokens_decode += first
+            self.wave_ft_steps += 1
+            st.wave_first_token_steps_max = max(st.wave_first_token_steps_max, self.wave_ft_steps)
+        self._admit()
+        return out
+
+    def apply_tokens(self, plan: Plan, ids) -> list[tuple[int, int, str | None]]:
+        """Apply a collected step's greedy ids; returns (rid, token, finish_reason | None) per emitted token."""
+        out = []
+        st = self.stats
+        if plan.kind == "prefill":
+            st.steps_prefill += 1
+            for g, s in enumerate(plan.seqs):
+                if s is None:
+                    continue
+                self.rr[g] += 1
+                s.pos += len(plan.items[g].ids)
+                if s.pos == s.pre:
+                    if s.pre == len(s.prompt):  # one-token prompt: the prefill head emits token 1
+                        st.first_tokens_prefill += 1
+                        out.append(self._emit(s, ids[g]))
+                    else:  # the wave's first decode step feeds the last prompt token; this head output is unused
+                        s.last = s.prompt[-1]
+        else:
+            st.steps_decode += 1
+            c = plan.shape[2]
+            st.decode_ctx_hist[c] = st.decode_ctx_hist.get(c, 0) + 1
+            st.max_rows_per_group = max(st.max_rows_per_group, max(len(r) for r in plan.seqs))
+            first = 0
+            for g, grp in enumerate(plan.seqs):
+                for s, tok in zip(grp, ids[g]):
+                    if s.done:  # plan 4: a zombie row of a pipelined step (its request already ended): dropped
+                        st.zombie_rows += 1
+                        continue
+                    if s.n_out == 0:
+                        first += 1
+                    out.append(self._emit(s, tok))
+            if first:
+                st.first_tokens_decode += first
+                self.wave_ft_steps += 1
+                st.wave_first_token_steps_max = max(st.wave_first_token_steps_max, self.wave_ft_steps)
+        self._admit()
+        return out
+
+    def _emit(self, s: Seq, tok: int):
+        s.n_out += 1
+        s.last = tok
+        fin = None
+        if tok in self.eos and not s.ignore_eos:
+            fin = "stop"
+        elif s.n_out >= s.max_tokens:
+            fin = "length"
+        if fin is not None:
+            s.done = True
+            del self.by_rid[s.rid]
+            self.groups[s.group].remove(s)
+            self.free[s.group].append(s.slot)
+            self.stats.finished += 1
+        return s.rid, tok, fin
