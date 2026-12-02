@@ -8,6 +8,7 @@
 | Qwen3-VL-32B-Instruct | – | – | – |
 | Qwen3-Embedding-8B | – | – | – |
 | Qwen3-ASR-1.7B (`trn2.48xlarge`, c8) | 136.50 audio-s/s | 184.08 audio-s/s | **+34.9% (1.35×)** ([recipe](examples/covex/qwen3_asr_two_replicas/serve.sh), [results](benchmarks/results/2026-11-28-qwen3-asr-1.7b-two-tp4-replicas.md)) |
+| Qwen3-TTS-1.7B-CustomVoice (`trn2.3xlarge`, 1 chip, VoxServe goodput) | not supported | 26.54 req/s | new model; 1 × H100: VoxServe 47, SGLang-Omni 30, vLLM-Omni 6 req/s ([server](examples/covex/qwen3_tts_trn2/README.md), [results](benchmarks/results/2026-11-24-qwen3-tts-1.7b-trn2-goodput.md)) |
 
 ---
 
