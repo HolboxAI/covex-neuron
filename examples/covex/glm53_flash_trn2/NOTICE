@@ -1,0 +1,7 @@
+glmflash: GLM-5.3-Flash serving engine for AWS Trainium2
+Copyright 2026 The glmflash authors
+
+Licensed under the Apache License, Version 2.0 (see the LICENSE file at the root of this repository).
+
+The GLM-5.3-Flash model weights (zai-org/GLM-5.3-Flash) are not included. Their authors license them separately.
+The engine calls NKI kernels from the AWS Neuron nkilib package at run time; nkilib is not vendored here.
